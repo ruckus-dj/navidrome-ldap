@@ -60,7 +60,7 @@ func New(ds model.DataStore) *Service {
 }
 
 func PasswordChangeable(u model.User) bool {
-	return u.IsAdmin || conf.Server().EnableUserEditing
+	return !u.IsLDAP() && (u.IsAdmin || conf.Server().EnableUserEditing)
 }
 
 func (s *Service) Login(ctx context.Context, username, password string, meta ClientMeta, scopes []string) (*Issued, error) {
@@ -229,6 +229,9 @@ func (s *Service) ChangePassword(ctx context.Context, p *Principal, current, new
 		}
 		if g.UserID != u.ID || g.UserEpoch != u.TokenEpoch {
 			return model.ErrInvalidAuth
+		}
+		if u.IsLDAP() {
+			return ErrPasswordManagedExternally
 		}
 		if !PasswordChangeable(*u) {
 			return model.ErrNotAuthorized

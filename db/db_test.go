@@ -15,6 +15,7 @@ import (
 	"github.com/navidrome/navidrome/tests"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/pressly/goose/v3"
 	"github.com/sirupsen/logrus"
 	"github.com/sirupsen/logrus/hooks/test"
 )
@@ -27,6 +28,27 @@ func TestDB(t *testing.T) {
 }
 
 var _ = configtest.RestoreAfterEachSpec()
+
+var _ = Describe("LDAP migration", func() {
+	It("upgrades an existing LDAP database without reclassifying users", func() {
+		ctx := GinkgoT().Context()
+		d := newDB(ctx, 20260929221042)
+		_, err := d.ExecContext(ctx, `
+			INSERT INTO goose_db_version(version_id, is_applied) VALUES (20260427000000, true), (20260430000000, true);
+			ALTER TABLE user ADD COLUMN auth_type VARCHAR NOT NULL DEFAULT 'local';
+			CREATE INDEX idx_user_auth_type ON user(auth_type);
+			INSERT INTO user(id, user_name, password, auth_type, created_at, updated_at) VALUES
+				('directory', 'directory', 'stale', 'ldap', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+				('local', 'local', 'keep', 'local', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(goose.UpContext(ctx, d, "migrations")).To(Succeed())
+		var count int
+		Expect(d.QueryRowContext(ctx, `SELECT count(*) FROM user WHERE
+			(id = 'directory' AND auth_type = 'ldap' AND password = '') OR
+			(id = 'local' AND auth_type = 'local' AND password = 'keep')`).Scan(&count)).To(Succeed())
+		Expect(count).To(Equal(2))
+	})
+})
 
 var _ = DescribeTable("FilePath",
 	func(dsn, expected string) {

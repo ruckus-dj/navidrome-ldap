@@ -102,8 +102,14 @@ func (r *userRepository) Put(ctx context.Context, u *model.User) error {
 	return r.putUser(ctx, u)
 }
 
-// putUser updates the user, or inserts it if there is none. colsToUpdate limits only the update.
+// putUser only inserts on full writes; a stale partial update must not recreate a deleted user.
 func (r *userRepository) putUser(ctx context.Context, u *model.User, colsToUpdate ...string) error {
+	if u.AuthType == "" {
+		u.AuthType = model.AuthTypeLocal
+	}
+	if u.IsLDAP() && u.NewPassword != "" {
+		return rest.ErrPermissionDenied
+	}
 	if u.ID == "" {
 		u.ID = id.NewRandom()
 	}
@@ -115,9 +121,20 @@ func (r *userRepository) putUser(ctx context.Context, u *model.User, colsToUpdat
 	// The epoch bump rides the password UPDATE: as two statements they can interleave with a
 	// concurrent change and leave a session valid that the other change should have revoked.
 	update := Update(r.tableName).Where(Eq{"id": u.ID}).Model(u, colsToUpdate...)
+	fullLDAPWrite := u.IsLDAP() && len(colsToUpdate) == 0
+	if !fullLDAPWrite {
+		// A concurrent LDAP promotion must invalidate a pending local password/profile edit.
+		update = update.Where(Eq{"auth_type": u.AuthType})
+	}
 	var isNewUser bool
 	var epoch int
-	if u.NewPassword != "" {
+	if fullLDAPWrite {
+		err := r.syncLDAPCredentials(ctx, update, u)
+		if err != nil && !errors.Is(err, model.ErrNotFound) {
+			return err
+		}
+		isNewUser = errors.Is(err, model.ErrNotFound)
+	} else if u.NewPassword != "" {
 		newEpoch, err := r.queryValue[int](ctx, update.Set("token_epoch", Expr("token_epoch + 1")).
 			Suffix("RETURNING token_epoch"))
 		switch {
@@ -136,6 +153,9 @@ func (r *userRepository) putUser(ctx context.Context, u *model.User, colsToUpdat
 		isNewUser = count == 0
 	}
 	if isNewUser {
+		if len(colsToUpdate) != 0 {
+			return model.ErrNotFound
+		}
 		insert := Insert(r.tableName).Model(u).Set("created_at", time.Now())
 		if _, err := r.executeSQL(ctx, insert); err != nil {
 			return err
@@ -160,8 +180,8 @@ func (r *userRepository) assignLibraries(ctx context.Context, u *model.User, isN
 	// Auto-assign all libraries to admin users in a single SQL operation
 	if u.IsAdmin {
 		sql := Expr(
-			"INSERT OR IGNORE INTO user_library (user_id, library_id) SELECT ?, id FROM library",
-			u.ID,
+			"INSERT OR IGNORE INTO user_library (user_id, library_id) SELECT ?, id FROM library WHERE EXISTS (SELECT 1 FROM user WHERE id = ? AND is_admin)",
+			u.ID, u.ID,
 		)
 		if _, err := r.executeSQL(ctx, sql); err != nil {
 			return fmt.Errorf("failed to assign all libraries to admin user: %w", err)
@@ -202,6 +222,49 @@ func (r *userRepository) UpdateLastLoginAt(ctx context.Context, id string) error
 	upd := Update(r.tableName).Where(Eq{"id": id}).Set("last_login_at", time.Now())
 	_, err := r.executeSQL(ctx, upd)
 	return err
+}
+
+func (r *userRepository) ClearPassword(ctx context.Context, id string) error {
+	count, err := r.executeSQL(ctx, Update(r.tableName).
+		Where(Eq{"id": id, "auth_type": model.AuthTypeLDAP}).
+		Set("password", "").Set("token_epoch", Expr("token_epoch + 1")))
+	if err == nil && count == 0 {
+		return model.ErrNotFound
+	}
+	return err
+}
+
+func (r *userRepository) UpdateLDAPAdmin(ctx context.Context, id string, isAdmin bool) error {
+	count, err := r.executeSQL(ctx, Update(r.tableName).
+		Where(Eq{"id": id, "auth_type": model.AuthTypeLDAP}).Set("is_admin", isAdmin))
+	if err == nil && count == 0 {
+		return model.ErrNotFound
+	}
+	return err
+}
+
+func (r *userRepository) SyncLDAPLogin(ctx context.Context, u *model.User, updateAdmin bool) error {
+	update := Update(r.tableName).Where(Eq{"id": u.ID}).
+		Set("name", u.Name).Set("email", u.Email).Set("updated_at", time.Now())
+	if updateAdmin {
+		update = update.Set("is_admin", u.IsAdmin)
+	}
+	if err := r.syncLDAPCredentials(ctx, update, u); err != nil {
+		return err
+	}
+	return r.assignLibraries(ctx, u, false)
+}
+
+func (r *userRepository) syncLDAPCredentials(ctx context.Context, update UpdateBuilder, u *model.User) error {
+	// Only promotion invalidates local sessions. Return the committed epoch for the new login token.
+	epoch, err := r.queryValue[int](ctx, update.Set("auth_type", model.AuthTypeLDAP).Set("password", "").
+		Set("token_epoch", Expr("token_epoch + CASE WHEN auth_type <> ? THEN 1 ELSE 0 END", model.AuthTypeLDAP)).
+		Suffix("RETURNING token_epoch"))
+	if err != nil {
+		return err
+	}
+	u.AuthType, u.Password, u.TokenEpoch = model.AuthTypeLDAP, "", epoch
+	return nil
 }
 
 func (r *userRepository) UpdateLastAccessAt(ctx context.Context, id string) error {
@@ -246,7 +309,7 @@ func (r *userRepository) ReadAll(ctx context.Context, options ...rest.QueryOptio
 
 func (r *userRepository) Save(ctx context.Context, u *model.User) (string, error) {
 	usr := loggedUser(ctx)
-	if !usr.IsAdmin {
+	if !usr.IsAdmin || (u.AuthType != "" && u.AuthType != model.AuthTypeLocal) {
 		return "", rest.ErrPermissionDenied
 	}
 	u.ID = ""
@@ -280,8 +343,18 @@ func (r *userRepository) Update(ctx context.Context, id string, entity model.Use
 		u.IsAdmin = false
 		u.UserName = usr.UserName
 	}
-	if err := r.requireRow(ctx, id); err != nil {
+	authType, err := r.queryValue[string](ctx, Select("auth_type").From(r.tableName).Where(Eq{"id": id}))
+	if err != nil {
 		return err
+	}
+	u.AuthType = authType
+	fields := sentFields(userRESTFields, cols)
+	if u.IsLDAP() {
+		if u.NewPassword != "" || u.CurrentPassword != "" {
+			return rest.ErrPermissionDenied
+		}
+		fields = sentFields([]string{"scrobbleFilter"}, cols)
+		u.IsAdmin = false
 	}
 
 	// Decrypt the user's existing password before validating. This is required otherwise the existing password entered by the user will never match.
@@ -291,7 +364,6 @@ func (r *userRepository) Update(ctx context.Context, id string, entity model.Use
 	if err := validatePasswordChange(u, usr); err != nil {
 		return err
 	}
-	fields := sentFields(userRESTFields, cols)
 	if len(fields) == 0 {
 		return nil
 	}
@@ -423,7 +495,7 @@ func (r *userRepository) initPasswordEncryptionKey(ctx context.Context) error {
 
 	// if not, try to re-encrypt all current passwords with new encryption key,
 	// assuming they were encrypted with the DefaultEncryptionKey
-	sql := r.newSelect(ctx).Columns("id", "user_name", "password")
+	sql := r.newSelect(ctx).Columns("id", "user_name", "password").Where(Eq{"auth_type": model.AuthTypeLocal})
 	users, err := r.queryAll[model.Users](ctx, sql)
 	if err != nil {
 		log.Error("Could not encrypt all passwords", err)
@@ -438,7 +510,7 @@ func (r *userRepository) initPasswordEncryptionKey(ctx context.Context) error {
 		u := users[i]
 		u.NewPassword = u.Password
 		if err := r.encryptPassword(ctx, &u); err == nil {
-			upd := Update(r.tableName).Set("password", u.NewPassword).Where(Eq{"id": u.ID})
+			upd := Update(r.tableName).Set("password", u.NewPassword).Where(Eq{"id": u.ID, "auth_type": model.AuthTypeLocal})
 			userCtx := log.WithSecrets(ctx, u.NewPassword)
 			_, err = r.executeSQL(userCtx, upd)
 			if err != nil {
@@ -470,6 +542,10 @@ func (r *userRepository) encryptPassword(ctx context.Context, u *model.User) err
 
 // decryptPassword decrypts u.Password
 func (r *userRepository) decryptPassword(ctx context.Context, u *model.User) error {
+	if u.IsLDAP() || u.Password == "" {
+		u.Password = ""
+		return nil
+	}
 	plaintext, err := utils.Decrypt(ctx, encKey, u.Password)
 	if err != nil {
 		log.Error(ctx, "Error decrypting user's password", "user", u.UserName, err)

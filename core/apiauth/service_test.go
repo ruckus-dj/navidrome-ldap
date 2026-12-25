@@ -29,6 +29,13 @@ var _ = Describe("Service", func() {
 	})
 
 	Describe("Login", func() {
+		It("does not issue a password grant for an LDAP account with an empty password", func() {
+			u := &model.User{UserName: "ldap-user", Name: "LDAP", AuthType: model.AuthTypeLDAP, IsAdmin: true}
+			Expect(realDS.User().Put(ctx, u)).To(Succeed())
+			_, err := svc.Login(ctx, u.UserName, "", meta, nil)
+			Expect(err).To(MatchError(model.ErrInvalidAuth))
+		})
+
 		It("creates a grant storing all, the user's epoch and the client metadata", func() {
 			u := createUser(ctx, "pw", false)
 			issued, err := svc.Login(ctx, u.UserName, "pw", meta, nil)
@@ -388,6 +395,16 @@ var _ = Describe("Service", func() {
 	})
 
 	Describe("PasswordChangeable", func() {
+		It("does not allow even LDAP admins to set a local password", func() {
+			u := model.User{UserName: "ldap-admin", Name: "LDAP", AuthType: model.AuthTypeLDAP, IsAdmin: true}
+			Expect(realDS.User().Put(ctx, &u)).To(Succeed())
+			Expect(PasswordChangeable(u)).To(BeFalse())
+			issued, err := svc.issue(ctx, realDS, u, "ldap", meta, nil)
+			Expect(err).NotTo(HaveOccurred())
+			p := &Principal{User: u, GrantID: issued.Grant.ID}
+			Expect(svc.ChangePassword(ctx, p, "", "new", false)).To(MatchError(ErrPasswordManagedExternally))
+		})
+
 		It("follows EnableUserEditing for non-admins only", func() {
 			conf.Update(func(c *conf.Options) { c.EnableUserEditing = false })
 			Expect(PasswordChangeable(model.User{IsAdmin: true})).To(BeTrue())

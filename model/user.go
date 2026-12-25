@@ -7,12 +7,18 @@ import (
 	"github.com/deluan/rest"
 )
 
+const (
+	AuthTypeLocal = "local"
+	AuthTypeLDAP  = "ldap"
+)
+
 type User struct {
 	ID           string     `db:"id" json:"id"`
 	UserName     string     `db:"user_name" json:"userName"`
 	Name         string     `db:"name" json:"name"`
 	Email        string     `db:"email" json:"email"`
 	IsAdmin      bool       `db:"is_admin" json:"isAdmin"`
+	AuthType     string     `db:"auth_type" json:"authType"`
 	LastLoginAt  *time.Time `db:"last_login_at" json:"lastLoginAt"`
 	LastAccessAt *time.Time `db:"last_access_at" json:"lastAccessAt"`
 	CreatedAt    time.Time  `db:"created_at,noupdate" json:"createdAt"`
@@ -34,6 +40,10 @@ type User struct {
 	CurrentPassword string `db:"-" json:"currentPassword,omitempty"`
 	// Whether the current password was auto-generated. Only set by Read
 	AutogenPassword bool `db:"-" json:"autogenPassword,omitempty"`
+}
+
+func (u User) IsLDAP() bool {
+	return u.AuthType == AuthTypeLDAP
 }
 
 func (u User) HasLibraryAccess(libraryID int) bool {
@@ -64,6 +74,10 @@ type UserRepository interface {
 	FindByUsername(ctx context.Context, username string) (*User, error)
 	// FindByUsernameWithPassword is the same as above, but also returns the decrypted password
 	FindByUsernameWithPassword(ctx context.Context, username string) (*User, error)
+	// ClearPassword revokes LDAP sessions even when no password is stored.
+	ClearPassword(ctx context.Context, id string) error
+	UpdateLDAPAdmin(ctx context.Context, id string, isAdmin bool) error
+	SyncLDAPLogin(ctx context.Context, u *User, updateAdmin bool) error
 
 	// Library association methods
 	GetUserLibraries(ctx context.Context, userID string) (Libraries, error)

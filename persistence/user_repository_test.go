@@ -116,6 +116,111 @@ var _ = Describe("UserRepository", func() {
 		})
 	})
 
+	Describe("LDAP", func() {
+		It("revokes LDAP sessions even when the password is already empty", func() {
+			u := model.User{UserName: "ldap-disabled", AuthType: model.AuthTypeLDAP}
+			Expect(repo.Put(ctx, &u)).To(Succeed())
+			_, err := sqlb.Update("user").Where(sqlb.Eq{"id": u.ID}).Set("password", "stale").Exec(ctx, testDB())
+			Expect(err).NotTo(HaveOccurred())
+			for epoch := 1; epoch <= 2; epoch++ {
+				Expect(repo.ClearPassword(ctx, u.ID)).To(Succeed())
+				got, err := repo.Get(ctx, u.ID)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(got.Password).To(BeEmpty())
+				Expect(got.TokenEpoch).To(Equal(epoch))
+			}
+		})
+
+		It("does not revoke local credentials during an LDAP sweep", func() {
+			u := model.User{UserName: "ldap-sweep-local", NewPassword: "keep"}
+			Expect(repo.Put(ctx, &u)).To(Succeed())
+			Expect(repo.ClearPassword(ctx, u.ID)).To(MatchError(model.ErrNotFound))
+			got, err := repo.FindByUsernameWithPassword(ctx, u.UserName)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got.Password).To(Equal("keep"))
+			Expect(got.TokenEpoch).To(BeZero())
+		})
+
+		It("returns the new epoch on promotion without revoking subsequent LDAP logins", func() {
+			u := model.User{UserName: "ldap-promotion-epoch", NewPassword: "before"}
+			Expect(repo.Put(ctx, &u)).To(Succeed())
+			u.NewPassword = "changed"
+			Expect(repo.Put(ctx, &u)).To(Succeed())
+			snapshot := model.User{ID: u.ID, AuthType: model.AuthTypeLDAP}
+			Expect(repo.SyncLDAPLogin(ctx, &snapshot, true)).To(Succeed())
+			Expect(snapshot.TokenEpoch).To(Equal(2))
+			Expect(repo.SyncLDAPLogin(ctx, &snapshot, false)).To(Succeed())
+			got, err := repo.Get(ctx, u.ID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got.TokenEpoch).To(Equal(2))
+		})
+
+		It("revokes local sessions on direct LDAP promotion", func() {
+			u := model.User{UserName: "ldap-direct-promotion"}
+			Expect(repo.Put(ctx, &u)).To(Succeed())
+			u.AuthType = model.AuthTypeLDAP
+			Expect(repo.Put(ctx, &u)).To(Succeed())
+			Expect(u.TokenEpoch).To(Equal(1))
+			got, err := repo.Get(ctx, u.ID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got.TokenEpoch).To(Equal(1))
+		})
+
+		It("promotes a local account without overwriting newer preferences or granting unchecked admin rights", func() {
+			u := model.User{UserName: "ldap-promote", NewPassword: "old", ScrobbleFilter: `{"all":[]}`}
+			Expect(repo.Put(ctx, &u)).To(Succeed())
+			Expect(u.AuthType).To(Equal(model.AuthTypeLocal))
+			Expect(repo.UpdateLDAPAdmin(ctx, u.ID, true)).To(MatchError(model.ErrNotFound))
+			snapshot := model.User{ID: u.ID, Name: "Directory", Email: "dir@example.com", IsAdmin: true}
+			Expect(repo.SyncLDAPLogin(ctx, &snapshot, false)).To(Succeed())
+			got, err := repo.Get(ctx, u.ID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got.IsLDAP()).To(BeTrue())
+			Expect(got.Password).To(BeEmpty())
+			Expect(got.Name).To(Equal(snapshot.Name))
+			Expect(got.Email).To(Equal(snapshot.Email))
+			Expect(got.ScrobbleFilter).To(Equal(u.ScrobbleFilter))
+			Expect(got.IsAdmin).To(BeFalse())
+			Expect(repo.UpdateLDAPAdmin(ctx, u.ID, true)).To(Succeed())
+			got, err = repo.Get(ctx, u.ID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got.IsAdmin).To(BeTrue())
+		})
+
+		It("allows only preference updates through REST for directory users", func() {
+			adminCtx := request.WithUser(ctx, adminUser)
+			api := repo.(rest.Persistable[model.User])
+			u := model.User{UserName: "ldap-rest", Name: "Directory", Email: "dir@example.com", AuthType: model.AuthTypeLDAP}
+			_, err := api.Save(adminCtx, &u)
+			Expect(err).To(MatchError(rest.ErrPermissionDenied))
+			Expect(repo.Put(ctx, &u)).To(Succeed())
+			edit := model.User{UserName: "other", Name: "Changed", Email: "other@example.com", AuthType: model.AuthTypeLocal,
+				IsAdmin: true, ScrobbleFilter: `{"all":[{"lt":{"rating":4}}]}`}
+			Expect(api.Update(adminCtx, u.ID, edit, "userName", "name", "email", "authType", "isAdmin", "scrobbleFilter")).To(Succeed())
+			Expect(api.Update(adminCtx, u.ID, model.User{NewPassword: "reset"}, "password")).To(MatchError(rest.ErrPermissionDenied))
+			got, err := repo.Get(ctx, u.ID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got.IsLDAP()).To(BeTrue())
+			Expect(got.Name).To(Equal(u.Name))
+			Expect(got.UserName).To(Equal(u.UserName))
+			Expect(got.Email).To(Equal(u.Email))
+			Expect(got.IsAdmin).To(BeFalse())
+			Expect(got.Password).To(BeEmpty())
+			Expect(got.ScrobbleFilter).To(Equal(edit.ScrobbleFilter))
+		})
+
+		It("rejects a stale local password update after promotion", func() {
+			u := model.User{UserName: "ldap-stale", AuthType: model.AuthTypeLDAP}
+			Expect(repo.Put(ctx, &u)).To(Succeed())
+			stale := model.User{ID: u.ID, AuthType: model.AuthTypeLocal, NewPassword: "stale"}
+			Expect(repo.(*userRepository).putUser(ctx, &stale, "password")).To(MatchError(model.ErrNotFound))
+			got, err := repo.Get(ctx, u.ID)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(got.Password).To(BeEmpty())
+			Expect(got.TokenEpoch).To(BeZero())
+		})
+	})
+
 	Describe("initPasswordEncryptionKey", func() {
 		It("never logs the encryption key checksum, but still logs its property id", func() {
 			conf.Update(func(c *conf.Options) { c.PasswordEncryptionKey = "a-new-password-encryption-key" })

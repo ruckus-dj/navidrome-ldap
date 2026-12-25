@@ -260,6 +260,19 @@ func runDeleteUser(ctx context.Context) {
 	log.Info(ctx, "Deleted user", "username", user.UserName)
 }
 
+func validateUserEdit(user *model.User, changePassword bool, newEmail string, remove bool) error {
+	if !user.IsLDAP() {
+		return nil
+	}
+	if changePassword {
+		return errors.New("LDAP user password is managed by the directory")
+	}
+	if (newEmail != "" && newEmail != user.Email) || (remove && user.Email != "") {
+		return errors.New("LDAP user email is managed by the directory")
+	}
+	return nil
+}
+
 func runUserEdit(ctx context.Context) {
 	ds, ctx := getAdminContext(ctx)
 
@@ -272,6 +285,10 @@ func runUserEdit(ctx context.Context) {
 
 		user, err = getUser(ctx, userID, tx)
 		if err != nil {
+			return err
+		}
+
+		if err := validateUserEdit(user, setPassword, email, removeEmail); err != nil {
 			return err
 		}
 

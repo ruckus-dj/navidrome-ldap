@@ -64,7 +64,7 @@ func (c dbChecker) Check(ctx context.Context, username, password string) (Creden
 	if err != nil {
 		return CredentialResult{}, err
 	}
-	if subtle.ConstantTimeCompare([]byte(u.Password), []byte(password)) != 1 {
+	if u.IsLDAP() || u.Password == "" || subtle.ConstantTimeCompare([]byte(u.Password), []byte(password)) != 1 {
 		return CredentialResult{Outcome: Rejected}, nil
 	}
 	return CredentialResult{Outcome: Authenticated, User: u, Provider: "password", PasswordLocal: true}, nil
