@@ -18,7 +18,6 @@ import {
   useRefresh,
   FormDataConsumer,
   usePermissions,
-  useRecordContext,
 } from 'react-admin'
 import { Typography } from '@material-ui/core'
 import { ReadOnlyDateField, Title } from '../common'
@@ -78,10 +77,6 @@ const UserEdit = (props) => {
   const dispatch = useDispatch()
 
   const isMyself = props.id === localStorage.getItem('userId')
-  const getNameHelperText = () =>
-    isMyself && {
-      helperText: translate('resources.user.helperTexts.name'),
-    }
   const canDelete = permissions === 'admin' && !isMyself
 
   const save = useCallback(
@@ -129,44 +124,66 @@ const UserEdit = (props) => {
         save={save}
         validate={validateForm}
       >
-        {permissions === 'admin' && (
-          <TextInput
-            spellCheck={false}
-            source="userName"
-            validate={[required()]}
-          />
-        )}
-        <TextInput
-          source="name"
-          validate={[required()]}
-          {...getNameHelperText()}
-        />
-        <TextInput spellCheck={false} source="email" validate={[email()]} />
-        <BooleanInput source="changePassword" />
         <FormDataConsumer>
-          {(formDataProps) => (
-            <CurrentPasswordInput
-              spellCheck={false}
-              isMyself={isMyself}
-              {...formDataProps}
-            />
-          )}
+          {({ formData }) => {
+            const ldap = formData.authType === 'ldap'
+            return (
+              <>
+                {ldap && (
+                  <Typography variant="body2" color="textSecondary">
+                    {translate('resources.user.message.ldapManagedAccount')}
+                  </Typography>
+                )}
+                {permissions === 'admin' && (
+                  <TextInput
+                    spellCheck={false}
+                    source="userName"
+                    validate={[required()]}
+                    disabled={ldap}
+                  />
+                )}
+                <TextInput
+                  source="name"
+                  validate={[required()]}
+                  disabled={ldap}
+                  helperText={
+                    isMyself && !ldap
+                      ? translate('resources.user.helperTexts.name')
+                      : undefined
+                  }
+                />
+                <TextInput
+                  spellCheck={false}
+                  source="email"
+                  validate={[email()]}
+                  disabled={ldap}
+                />
+                {!ldap && (
+                  <>
+                    <BooleanInput source="changePassword" />
+                    <CurrentPasswordInput
+                      spellCheck={false}
+                      isMyself={isMyself}
+                      formData={formData}
+                    />
+                    <NewPasswordInput spellCheck={false} formData={formData} />
+                  </>
+                )}
+              </>
+            )
+          }}
         </FormDataConsumer>
-        <FormDataConsumer>
-          {(formDataProps) => (
-            <NewPasswordInput spellCheck={false} {...formDataProps} />
-          )}
-        </FormDataConsumer>
-
-        {permissions === 'admin' && (
-          <BooleanInput source="isAdmin" initialValue={false} />
-        )}
 
         {/* Conditional Library Selection for Admin Users Only */}
         {permissions === 'admin' && (
           <FormDataConsumer>
             {({ formData }) => (
               <>
+                <BooleanInput
+                  source="isAdmin"
+                  initialValue={false}
+                  disabled={formData.authType === 'ldap'}
+                />
                 {!formData.isAdmin && <LibrarySelectionField />}
 
                 {formData.isAdmin && (

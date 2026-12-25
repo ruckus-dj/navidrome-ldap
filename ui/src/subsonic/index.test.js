@@ -21,6 +21,19 @@ beforeEach(() => {
   })
 })
 
+it('uses the session JWT for new and queued URLs without local credentials', () => {
+  const credentials = { username: 'jane', token: 'session' }
+  localStorage.getItem.mockImplementation((key) => credentials[key] || null)
+  expect(subsonic.url('ping')).toContain('u=jane&jwt=session')
+  expect(
+    subsonic.withCurrentCredentials('/rest/stream?u=jane&t=old&s=salt'),
+  ).toBe('/rest/stream?u=jane&jwt=session')
+  credentials.token = 'new'
+  expect(
+    subsonic.withCurrentCredentials('/rest/stream?u=jane&jwt=session'),
+  ).toBe('/rest/stream?u=jane&jwt=new')
+})
+
 describe('getCoverArtUrl', () => {
   beforeEach(() => {
     // Mock window.location

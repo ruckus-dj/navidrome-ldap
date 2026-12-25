@@ -179,7 +179,8 @@
         "listenBrainzToken": "Enter your ListenBrainz user token.",
         "clickHereForToken": "Click here to get your token",
         "selectAllLibraries": "Select all libraries",
-        "adminAutoLibraries": "Admin users automatically have access to all libraries"
+        "adminAutoLibraries": "Admin users automatically have access to all libraries",
+        "ldapManagedAccount": "Your LDAP directory manages the username, name, email and password for this account."
       }
     },
     "player": {

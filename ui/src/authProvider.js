@@ -22,8 +22,14 @@ function storeAuthenticationInfo(authInfo) {
   localStorage.setItem('username', authInfo.username)
   authInfo.avatar && localStorage.setItem('avatar', authInfo.avatar)
   localStorage.setItem('role', authInfo.isAdmin ? 'admin' : 'regular')
-  localStorage.setItem('subsonic-salt', authInfo.subsonicSalt)
-  localStorage.setItem('subsonic-token', authInfo.subsonicToken)
+  const { subsonicSalt, subsonicToken } = authInfo
+  if (subsonicSalt && subsonicToken) {
+    localStorage.setItem('subsonic-salt', subsonicSalt)
+    localStorage.setItem('subsonic-token', subsonicToken)
+  } else {
+    localStorage.removeItem('subsonic-salt')
+    localStorage.removeItem('subsonic-token')
+  }
   localStorage.setItem('is-authenticated', 'true')
 }
 

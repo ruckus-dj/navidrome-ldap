@@ -52,7 +52,9 @@ vi.mock('react-admin', () => ({
     hooks.save = save
     return <form data-testid="simple-form">{children}</form>
   },
-  TextInput: ({ source }) => <input data-testid={`text-input-${source}`} />,
+  TextInput: ({ source, disabled }) => (
+    <input data-testid={`text-input-${source}`} disabled={disabled} />
+  ),
   BooleanInput: ({ source }) => (
     <input type="checkbox" data-testid={`boolean-input-${source}`} />
   ),
@@ -125,6 +127,18 @@ describe('<UserEdit />', () => {
     afterEach(() => {
       hooks.formData = {}
       localStorage.removeItem('userId')
+    })
+
+    it('prevents local changes to LDAP identity and password fields', () => {
+      hooks.formData = { authType: 'ldap', changePassword: true }
+      render(<UserEdit id="user1" permissions="admin" />)
+
+      for (const field of ['userName', 'name', 'email']) {
+        expect(screen.getByTestId(`text-input-${field}`)).toBeDisabled()
+      }
+      expect(screen.queryByTestId('boolean-input-changePassword')).toBeNull()
+      expect(screen.queryByTestId('password-input-currentPassword')).toBeNull()
+      expect(screen.queryByTestId('password-input-password')).toBeNull()
     })
 
     it('is asked when users change a password they know', () => {

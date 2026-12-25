@@ -201,4 +201,14 @@ describe('auth info sent with the page', () => {
 
     expect(localStorage.getItem('username')).toBe('jane')
   })
+
+  it('clears stale local credentials for a session without a Subsonic password', async () => {
+    localStorage.setItem('subsonic-token', 'previous')
+    localStorage.setItem('subsonic-salt', 'salt')
+    await loadWithConfig({
+      session: { id: '1', name: 'Jane', username: 'jane', token: 'jwt' },
+    })
+    expect(localStorage.getItem('subsonic-token')).toBeNull()
+    expect(localStorage.getItem('subsonic-salt')).toBeNull()
+  })
 })

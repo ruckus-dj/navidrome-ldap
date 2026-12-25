@@ -5,18 +5,33 @@ import {
   clientUniqueIdHeader,
 } from '../dataProvider'
 
-const url = (command, id, options) => {
-  const username = localStorage.getItem('username')
+const setCredentials = (params) => {
   const token = localStorage.getItem('subsonic-token')
   const salt = localStorage.getItem('subsonic-salt')
-  if (!username || !token || !salt) {
+  if (token && salt) {
+    params.delete('jwt')
+    params.set('t', token)
+    params.set('s', salt)
+    return true
+  }
+  const jwt = localStorage.getItem('token')
+  if (!jwt) {
+    return false
+  }
+  params.delete('t')
+  params.delete('s')
+  params.set('jwt', jwt)
+  return true
+}
+
+const url = (command, id, options) => {
+  const username = localStorage.getItem('username')
+  const params = new URLSearchParams()
+  params.append('u', username)
+  if (!username || !setCredentials(params)) {
     return ''
   }
 
-  const params = new URLSearchParams()
-  params.append('u', username)
-  params.append('t', token)
-  params.append('s', salt)
   params.append('f', 'json')
   params.append('v', '1.8.0')
   params.append('c', 'NavidromeUI')
@@ -46,9 +61,7 @@ const withCurrentCredentials = (value) => {
   }
   const [path, query] = value.split('?')
   const params = new URLSearchParams(query)
-  params.set('t', localStorage.getItem('subsonic-token'))
-  params.set('s', localStorage.getItem('subsonic-salt'))
-  return `${path}?${params}`
+  return setCredentials(params) ? `${path}?${params}` : ''
 }
 
 const ping = () => httpClient(url('ping'))
