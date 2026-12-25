@@ -15,6 +15,14 @@ set -e
 WORKSPACE=$1
 ARCH=$2
 NAVIDROME_BUILD_VERSION=$(echo "$GIT_TAG" | sed -e 's/^v//' -e 's/-SNAPSHOT/.1/')
+case "$GIT_TAG" in
+  v*-ldap.*)
+    # MSI compares just three numeric fields. Reserve 100 builds per patch.
+    NAVIDROME_BUILD_VERSION=$(echo "${GIT_TAG#v}" | awk -F '[.-]' '
+      $5 >= 100 || $3 * 100 + $5 > 65535 { exit 1 }
+      { printf "%d.%d.%d", $1, $2, $3 * 100 + $5 }')
+    ;;
+esac
 
 echo "Building MSI package for $ARCH, version $NAVIDROME_BUILD_VERSION"
 
