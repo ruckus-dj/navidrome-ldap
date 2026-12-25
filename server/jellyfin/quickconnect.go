@@ -129,6 +129,9 @@ func (api *Router) authenticateWithQuickConnect(w http.ResponseWriter, r *http.R
 		api.internalError(w, r, err)
 		return
 	}
+	if err := api.ds.User().UpdateLastLoginAt(ctx, usr.ID); err != nil {
+		log.Error(ctx, "Jellyfin API: could not update last login date", "username", usr.UserName, err)
+	}
 	api.signIn(w, r, usr)
 }
 

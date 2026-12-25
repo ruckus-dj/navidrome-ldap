@@ -13,9 +13,11 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/deluan/rest"
 	"github.com/go-chi/jwtauth/v5"
+	"github.com/go-ldap/ldap/v3"
 	"github.com/lestrrat-go/jwx/v3/jwt"
 	"github.com/navidrome/navidrome/conf"
 	"github.com/navidrome/navidrome/consts"
@@ -46,7 +48,7 @@ func login(ds model.DataStore) func(w http.ResponseWriter, r *http.Request) {
 }
 
 func doLogin(ds model.DataStore, username string, password string, w http.ResponseWriter, r *http.Request) {
-	user, err := validateLogin(r.Context(), ds.User(), username, password)
+	user, err := ValidateLogin(r.Context(), ds.User(), username, password)
 	if err != nil {
 		_ = rest.RespondWithError(w, http.StatusInternalServerError, "Unknown error authentication user. Please try again")
 		return
@@ -87,6 +89,9 @@ func buildAuthPayload(user *model.User) map[string]any {
 		payload["avatar"] = gravatar.Url(user.Email, 50)
 	}
 
+	if user.IsLDAP() || user.Password == "" {
+		return payload
+	}
 	bytes := make([]byte, 3)
 	_, err := rand.Read(bytes)
 	if err != nil {
@@ -146,20 +151,173 @@ func createAdmin(ds model.DataStore) func(w http.ResponseWriter, r *http.Request
 	}
 }
 
-func validateLogin(ctx context.Context, userRepo model.UserRepository, userName, password string) (*model.User, error) {
-	u, err := userRepo.FindByUsernameWithPassword(ctx, userName)
-	if errors.Is(err, model.ErrNotFound) {
+func ValidateLogin(ctx context.Context, userRepo model.UserRepository, userName, password string) (*model.User, error) {
+	if userName == "" || password == "" {
 		return nil, nil
 	}
-	if err != nil {
+	// Existing accounts belong to one provider. Never send local credentials to LDAP.
+	u, err := userRepo.FindByUsernameWithPassword(ctx, userName)
+	if err != nil && !errors.Is(err, model.ErrNotFound) {
 		return nil, err
 	}
-	if u.Password != password {
+	if errors.Is(err, model.ErrNotFound) || u.IsLDAP() {
+		return validateLoginLDAP(ctx, userRepo, userName, password)
+	}
+	if u.Password == "" || u.Password != password {
 		return nil, nil
 	}
 	err = userRepo.UpdateLastLoginAt(ctx, u.ID)
 	if err != nil {
 		log.Error(ctx, "Could not update LastLoginAt", "user", userName)
+	}
+	return u, nil
+}
+
+func validateLoginLDAP(ctx context.Context, userRepo model.UserRepository, userName, password string) (*model.User, error) {
+	opts := conf.Server().LDAP
+	if opts.Host == "" || !strings.Contains(opts.SearchFilter, "%s") {
+		return nil, nil
+	}
+
+	runtime := getLDAPRuntime()
+	ldapCtx, cancel := context.WithTimeout(ctx, runtime.settings.timeout)
+	defer cancel()
+	started := time.Now()
+	defer func() { log.Debug(ldapCtx, "LDAP authentication completed", "duration", time.Since(started)) }()
+	if err := runtime.acquireRequest(ldapCtx); err != nil {
+		return nil, err
+	}
+	defer runtime.releaseRequest()
+
+	mailAttr := opts.Mail
+	nameAttr := opts.Name
+	filter := presenceFilter(userName)
+	if opts.DisabledFilter != "" {
+		filter = "(&" + filter + "(!" + opts.DisabledFilter + "))"
+	}
+
+	searchRequest := ldap.NewSearchRequest(
+		opts.Base,
+		ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 0, false,
+		filter,
+		[]string{"dn", nameAttr, mailAttr},
+		nil,
+	)
+	phase := time.Now()
+	sr, err := runtime.serviceSearch(ldapCtx, searchRequest)
+	if err != nil {
+		if ctxErr := ldapContextError(ldapCtx, err); ctxErr != nil {
+			return nil, ctxErr
+		}
+		log.Error("LDAP search failed", "user", userName, err)
+		return nil, nil
+	}
+	log.Debug(ctx, "LDAP user search completed", "duration", time.Since(phase))
+	if len(sr.Entries) != 1 {
+		log.Warn("LDAP search returned unexpected number of entries", "user", userName, "matches", len(sr.Entries))
+		return nil, nil
+	}
+
+	entry := sr.Entries[0]
+
+	// Group membership queries may only be readable by the service account.
+	// Search has completed; run the independent service-account query in
+	// parallel with a fresh user connection so neither credential can leak
+	// into the other's connection.
+	var adminCheck func(context.Context) ldapAdminResult
+	if adminCheckEnabled() {
+		adminCheck = func(searchCtx context.Context) ldapAdminResult {
+			adminStarted := time.Now()
+			isAdmin, searchErr := ldapAdminLookup(searchCtx, runtime, userName, entry.DN)
+			log.Debug(searchCtx, "LDAP admin search completed", "duration", time.Since(adminStarted))
+			if searchErr != nil {
+				if ctxErr := ldapContextError(searchCtx, searchErr); ctxErr != nil {
+					return ldapAdminResult{err: ctxErr}
+				}
+				log.Warn(searchCtx, "LDAP admin lookup failed; preserving existing IsAdmin", "user", userName, searchErr)
+				return ldapAdminResult{}
+			}
+			return ldapAdminResult{isAdmin: isAdmin, authoritative: true}
+		}
+	}
+
+	phase = time.Now()
+	adminCheckResult, userBindErr := verifyLDAPUserAndAdmin(ldapCtx, func() error {
+		userConn, dialErr := dialLDAP(ldapCtx, runtime.settings.host)
+		if dialErr != nil {
+			return dialErr
+		}
+		defer userConn.abort()
+		return bindLDAPUser(ldapCtx, userConn, entry.DN, password)
+	}, adminCheck)
+	log.Debug(ldapCtx, "LDAP user bind and admin check completed", "duration", time.Since(phase))
+	if userBindErr != nil {
+		if ctxErr := ldapContextError(ldapCtx, userBindErr); ctxErr != nil {
+			return nil, ctxErr
+		}
+		log.Warn("LDAP user authentication failed", "user", userName, userBindErr)
+		return nil, nil
+	}
+	if ctxErr := ldapContextError(ldapCtx, nil); ctxErr != nil {
+		return nil, ctxErr
+	}
+
+	return syncLDAPLoginRecord(ldapCtx, userRepo, userName, entry, nameAttr, mailAttr, adminCheckResult)
+}
+
+func ldapAdminLookup(ctx context.Context, runtime *ldapRuntime, userName, authenticatedDN string) (bool, error) {
+	request := ldap.NewSearchRequest(conf.Server().LDAP.Base, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 0, false, buildAdminFilter(userName), []string{"dn"}, nil)
+	result, err := runtime.serviceSearch(ctx, request)
+	if err != nil {
+		return false, err
+	}
+	return ldapAdminResultForDN(result, authenticatedDN)
+}
+
+func syncLDAPLoginRecord(ctx context.Context, userRepo model.UserRepository, userName string, entry *ldap.Entry, nameAttr, mailAttr string, adminCheckResult *bool) (*model.User, error) {
+	if ctxErr := ldapContextError(ctx, nil); ctxErr != nil {
+		return nil, ctxErr
+	}
+	u, err := userRepo.FindByUsername(ctx, userName)
+	if errors.Is(err, model.ErrNotFound) {
+		u = &model.User{UserName: userName}
+	} else if err != nil {
+		if ctxErr := ldapContextError(ctx, err); ctxErr != nil {
+			return nil, ctxErr
+		}
+		log.Error(ctx, "Could not look up LDAP user in DB", "user", userName, err)
+		return nil, nil
+	} else if !u.IsLDAP() {
+		// A local account may have been created while the directory bind was in flight.
+		return nil, nil
+	}
+	newName, newEmail := entry.GetAttributeValue(nameAttr), entry.GetAttributeValue(mailAttr)
+	changed := u.Name != newName || u.Email != newEmail
+	u.Name, u.Email, u.AuthType = newName, newEmail, model.AuthTypeLDAP
+	oldAdmin := u.IsAdmin
+	applyLDAPAdminResult(u, adminCheckResult)
+	changed = changed || oldAdmin != u.IsAdmin
+	if u.ID == "" {
+		err = userRepo.Put(ctx, u)
+	} else if changed || u.IsAdmin || u.Password != "" {
+		err = userRepo.SyncLDAPLogin(ctx, u, adminCheckResult != nil)
+	}
+	if err != nil {
+		if ctxErr := ldapContextError(ctx, err); ctxErr != nil {
+			return nil, ctxErr
+		}
+		log.Error(ctx, "Could not save LDAP user", "user", userName, err)
+		return nil, nil
+	}
+	u.Password = ""
+	if err := userRepo.UpdateLastLoginAt(ctx, u.ID); err != nil {
+		if ctxErr := ldapContextError(ctx, err); ctxErr != nil {
+			return nil, ctxErr
+		}
+		log.Error(ctx, "Could not update LastLoginAt", "user", userName, err)
+	}
+	if ctxErr := ldapContextError(ctx, nil); ctxErr != nil {
+		return nil, ctxErr
 	}
 	return u, nil
 }

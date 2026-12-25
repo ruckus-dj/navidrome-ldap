@@ -24,6 +24,7 @@ import (
 	"github.com/navidrome/navidrome/model/request"
 	"github.com/navidrome/navidrome/persistence"
 	"github.com/navidrome/navidrome/persistence/persistencetest"
+	"github.com/navidrome/navidrome/server/internal/ldaptest"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -331,6 +332,24 @@ var _ = Describe("Middlewares", func() {
 			})
 		})
 
+		It("accepts a web session JWT for LDAP playback until the liveness sweep revokes it", func() {
+			auth.Init(ctx, ds)
+			user := &model.User{UserName: "ldap-player", AuthType: model.AuthTypeLDAP}
+			Expect(ds.User().Put(ctx, user)).To(Succeed())
+			token, err := auth.CreateToken(user)
+			Expect(err).NotTo(HaveOccurred())
+			serve := func() {
+				authenticate(ds)(next).ServeHTTP(w, newGetRequest("u=ldap-player", "jwt="+token))
+			}
+			serve()
+			Expect(next.called).To(BeTrue())
+			Expect(ds.User().ClearPassword(ctx, user.ID)).To(Succeed())
+			next = &mockHandler{}
+			serve()
+			Expect(next.called).To(BeFalse())
+			Expect(w.Body.String()).To(ContainSubstring(`code="40"`))
+		})
+
 		When("using API key authentication", func() {
 			var key string
 			serve := func(params ...string) {
@@ -373,6 +392,35 @@ var _ = Describe("Middlewares", func() {
 
 				Expect(w.Body.String()).To(ContainSubstring(`code="44"`))
 				Expect(next.called).To(BeFalse())
+			})
+
+			DescribeTable("rejects an existing player key after LDAP promotion",
+				func(passwordField bool) {
+					usr, err := ds.User().FindByUsername(ctx, "admin")
+					Expect(err).NotTo(HaveOccurred())
+					Expect(ds.User().SyncLDAPLogin(ctx, usr, false)).To(Succeed())
+					if passwordField {
+						serve("u=admin", "p="+key)
+						Expect(w.Body.String()).To(ContainSubstring(`code="40"`))
+					} else {
+						serve("apiKey=" + key)
+						Expect(w.Body.String()).To(ContainSubstring(`code="44"`))
+					}
+					Expect(next.called).To(BeFalse())
+				},
+				Entry("as an API key", false),
+				Entry("as a legacy password", true),
+			)
+
+			It("does not submit an LDAP user's existing key to the directory", func() {
+				binds := ldaptest.Serve(GinkgoT())
+				usr, err := ds.User().FindByUsername(ctx, "admin")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(ds.User().SyncLDAPLogin(ctx, usr, false)).To(Succeed())
+				serve("u=admin", "p=enc:"+hex.EncodeToString([]byte(key)))
+				Expect(w.Body.String()).To(ContainSubstring(`code="40"`))
+				Expect(next.called).To(BeFalse())
+				Expect(binds.Load()).To(BeZero())
 			})
 
 			DescribeTable("rejects apiKey mixed with other credentials with error 43",

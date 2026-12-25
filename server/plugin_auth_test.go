@@ -54,6 +54,18 @@ var _ = Describe("loginFromHandoff", func() {
 		Expect(session).To(HaveKeyWithValue("id", jane.ID))
 	})
 
+	It("provides a playback JWT rather than an empty-password token for an LDAP account", func() {
+		Expect(ds.User().SyncLDAPLogin(ctx, &jane, false)).To(Succeed())
+		session, errKey := redeem(ds)
+		Expect(errKey).To(BeEmpty())
+		Expect(session).NotTo(HaveKey("subsonicToken"))
+		Expect(session).NotTo(HaveKey("subsonicSalt"))
+		claims, err := auth.Validate(session["token"].(string))
+		Expect(err).NotTo(HaveOccurred())
+		Expect(claims.Subject).To(Equal(jane.UserName))
+		Expect(auth.CheckClaims(claims, jane, auth.AudienceSubsonic)).To(Succeed())
+	})
+
 	It("refuses when another user takes over the username meanwhile", func() {
 		swapUsername := func() {
 			renamed := jane

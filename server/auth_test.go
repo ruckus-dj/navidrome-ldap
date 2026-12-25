@@ -23,6 +23,7 @@ import (
 	"github.com/navidrome/navidrome/model/request"
 	"github.com/navidrome/navidrome/persistence"
 	"github.com/navidrome/navidrome/persistence/persistencetest"
+	"github.com/navidrome/navidrome/server/internal/ldaptest"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/sirupsen/logrus"
@@ -44,6 +45,35 @@ var _ = Describe("Auth", func() {
 		BeforeEach(func() {
 			ds = persistence.New(db.Db())
 			auth.Init(ctx, ds)
+		})
+
+		It("rejects empty credentials for accounts without a local password", func() {
+			Expect(ds.User().Put(ctx, &model.User{UserName: "empty"})).To(Succeed())
+			u, err := ValidateLogin(ctx, ds.User(), "empty", "")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(u).To(BeNil())
+		})
+
+		It("does not issue a Subsonic password token for LDAP logins", func() {
+			payload := buildAuthPayload(&model.User{UserName: "alice", AuthType: model.AuthTypeLDAP})
+			Expect(payload).NotTo(HaveKey("subsonicSalt"))
+			Expect(payload).NotTo(HaveKey("subsonicToken"))
+		})
+
+		It("keeps local accounts local when an LDAP identity has the same username", func() {
+			binds := ldaptest.Serve(GinkgoT())
+			local := &model.User{UserName: "Ldapper", Name: "Local admin", IsAdmin: true, NewPassword: "local-secret"}
+			Expect(ds.User().Put(ctx, local)).To(Succeed())
+			user, err := ValidateLogin(ctx, ds.User(), "ldapper", "directory-secret")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(user).To(BeNil())
+			user, err = ValidateLogin(ctx, ds.User(), "ldapper", "local-secret")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(user.ID).To(Equal(local.ID))
+			Expect(user.IsLDAP()).To(BeFalse())
+			Expect(user.IsAdmin).To(BeTrue())
+			Expect(user.Name).To(Equal("Local admin"))
+			Expect(binds.Load()).To(BeZero())
 		})
 
 		Describe("createAdmin", func() {

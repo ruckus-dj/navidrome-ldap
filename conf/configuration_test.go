@@ -420,6 +420,35 @@ var _ = Describe("Configuration", func() {
 		)
 	})
 
+	Describe("LDAP", func() {
+		It("rejects search filters that do not identify the user", func() {
+			viper.Set("ldap.host", "ldaps://directory")
+			viper.Set("ldap.searchfilter", "(objectClass=person)")
+			Expect(func() { conf.Load(true) }).To(PanicWith(ContainSubstring("ND_LDAP_SEARCHFILTER")))
+		})
+
+		It("rejects admin filters that do not identify the user", func() {
+			viper.Set("ldap.adminfilter", "(memberOf=cn=admins,dc=example,dc=org)")
+			Expect(func() { conf.Load(true) }).To(PanicWith(ContainSubstring("ND_LDAP_ADMINFILTER")))
+		})
+
+		It("loads directory policy and pool settings from the environment", func() {
+			GinkgoT().Setenv("ND_LDAP_LIVENESSSCHEDULE", "15m")
+			GinkgoT().Setenv("ND_LDAP_DISABLEDFILTER", "(loginShell=/sbin/nologin)")
+			GinkgoT().Setenv("ND_LDAP_ADMINFILTER", "(&(memberOf=cn=admins)(uid=%s))")
+			GinkgoT().Setenv("ND_LDAP_POOLSIZE", "7")
+			GinkgoT().Setenv("ND_LDAP_TIMEOUT", "3s")
+			conf.InitConfig("", true)
+			conf.Load(true)
+			o := conf.Server().LDAP
+			Expect(o.LivenessSchedule).To(Equal("15m"))
+			Expect(o.DisabledFilter).To(Equal("(loginShell=/sbin/nologin)"))
+			Expect(o.AdminFilter).To(Equal("(&(memberOf=cn=admins)(uid=%s))"))
+			Expect(o.PoolSize).To(Equal(7))
+			Expect(o.Timeout).To(Equal(3 * time.Second))
+		})
+	})
+
 	Describe("MaxImageSize floor", func() {
 		It("is raised to MaxImageUploadSize when configured lower", func() {
 			viper.SetDefault("maximagesize", "5MB")

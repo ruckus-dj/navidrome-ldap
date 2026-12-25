@@ -129,6 +129,7 @@ type Options struct {
 	Inspect                         inspectOptions      `json:",omitzero"`
 	Subsonic                        subsonicOptions     `json:",omitzero"`
 	Transcoding                     transcodingOptions  `json:",omitzero"`
+	LDAP                            ldapOptions         `json:",omitzero"`
 	LastFM                          lastfmOptions       `json:",omitzero"`
 	Deezer                          deezerOptions       `json:",omitzero"`
 	ListenBrainz                    listenBrainzOptions `json:",omitzero"`
@@ -203,6 +204,53 @@ type subsonicOptions struct {
 	EnableAverageRating   bool
 	LegacyClients         string
 	MinimalClients        string
+}
+
+type ldapOptions struct {
+	Host         string
+	BindDN       string
+	BindPassword string
+	Base         string
+	SearchFilter string
+	Mail         string
+	Name         string
+	// PoolSize bounds reusable service-account connections. User binds always
+	// use a separate, one-request connection.
+	PoolSize int
+	// MaxConcurrent bounds LDAP authentication requests, including user binds.
+	MaxConcurrent int
+	// Timeout bounds each LDAP authentication request.
+	Timeout time.Duration
+	// IdleTimeout bounds how long an unused service connection stays open.
+	IdleTimeout time.Duration
+	// MaxLifetime bounds the lifetime of a pooled service connection. Leased
+	// connections are retired when returned, never closed while in use.
+	MaxLifetime time.Duration
+
+	// Empty disables background directory reconciliation.
+	LivenessSchedule string
+	// DisabledFilter is an optional LDAP filter clause that, when ANDed
+	// with the per-user SearchFilter, identifies disabled directory
+	// entries (e.g. AD's `(userAccountControl:1.2.840.113556.1.4.803:=2)`
+	// or a custom `(loginShell=/sbin/nologin)`). When set, an entry that
+	// still exists but matches this filter is treated the same as one
+	// that has been removed. The filter applies to the user's own
+	// attributes — it is NOT formatted with the username.
+	DisabledFilter string
+
+	// AdminGroup is the DN of an LDAP group whose members should be
+	// granted Navidrome admin. When set, IsAdmin is recomputed against
+	// the directory on every LDAP login and on every liveness sweep —
+	// becoming the single source of truth for admin membership. The
+	// search uses `(&(memberOf=<AdminGroup>)<SearchFilter for user>)`.
+	// Mutually exclusive with AdminFilter (AdminGroup wins if both set).
+	AdminGroup string
+	// AdminFilter is an alternative to AdminGroup for directories that
+	// don't expose `memberOf` or for more complex admin-membership rules.
+	// The filter MUST contain `%s`, which is replaced by the escaped
+	// username, mirroring SearchFilter. Example:
+	// `(&(memberOf=cn=nd-admins,ou=groups,dc=example,dc=org)(uid=%s))`.
+	AdminFilter string
 }
 
 type TagConf struct {
@@ -407,6 +455,8 @@ func Load(noConfigDump bool) {
 	err = run.Sequentially(
 		s.validateScanSchedule,
 		s.validateBackupSchedule,
+		s.validateLDAPLivenessSchedule,
+		s.validateLDAPFilters,
 		s.validatePlaylistsPath,
 		validateEnum("Scanner.PurgeMissing", &s.Scanner.PurgeMissing,
 			consts.PurgeMissingNever, consts.PurgeMissingAlways, consts.PurgeMissingFull),
@@ -523,6 +573,11 @@ func (s *Options) logConfigSource() {
 }
 
 func (s *Options) dump(w io.Writer) {
+	if s.LDAP.BindPassword != "" {
+		masked := *s
+		masked.LDAP.BindPassword = "****"
+		s = &masked
+	}
 	prettyConf := pretty.Sprintf("Configuration: %# v", s)
 	if s.EnableLogRedacting {
 		prettyConf = log.Redact(prettyConf)
@@ -1017,6 +1072,26 @@ func (s *Options) validateScanSchedule() error {
 	return err
 }
 
+func (s *Options) validateLDAPLivenessSchedule() error {
+	if s.LDAP.LivenessSchedule == "0" || s.LDAP.LivenessSchedule == "" {
+		s.LDAP.LivenessSchedule = ""
+		return nil
+	}
+	var err error
+	s.LDAP.LivenessSchedule, err = validateSchedule(s.LDAP.LivenessSchedule, "LDAP.LivenessSchedule")
+	return err
+}
+
+func (s *Options) validateLDAPFilters() error {
+	if !strings.Contains(s.LDAP.SearchFilter, "%s") {
+		return errors.New("ND_LDAP_SEARCHFILTER must contain %s placeholder for the username")
+	}
+	if af := s.LDAP.AdminFilter; af != "" && !strings.Contains(af, "%s") {
+		return errors.New("ND_LDAP_ADMINFILTER must contain %s placeholder for the username")
+	}
+	return nil
+}
+
 func (s *Options) validateBackupSchedule() error {
 	if s.Backup.Path.String() == "" || s.Backup.Schedule == "" || s.Backup.Count == 0 {
 		s.Backup.Schedule = ""
@@ -1239,6 +1314,22 @@ func setViperDefaults() {
 	viper.SetDefault("listenbrainz.baseurl", consts.DefaultListenBrainzBaseURL)
 	viper.SetDefault("listenbrainz.artistalgorithm", consts.DefaultListenBrainzArtistAlgorithm)
 	viper.SetDefault("listenbrainz.trackalgorithm", consts.DefaultListenBrainzTrackAlgorithm)
+	viper.SetDefault("ldap.host", "")
+	viper.SetDefault("ldap.binddn", "")
+	viper.SetDefault("ldap.bindpassword", "")
+	viper.SetDefault("ldap.base", "")
+	viper.SetDefault("ldap.searchfilter", "(&(objectClass=inetOrgPerson)(uid=%s))")
+	viper.SetDefault("ldap.mail", "mail")
+	viper.SetDefault("ldap.name", "cn")
+	viper.SetDefault("ldap.poolsize", 4)
+	viper.SetDefault("ldap.maxconcurrent", 16)
+	viper.SetDefault("ldap.timeout", 10*time.Second)
+	viper.SetDefault("ldap.idletimeout", 15*time.Minute)
+	viper.SetDefault("ldap.maxlifetime", time.Hour)
+	viper.SetDefault("ldap.livenessschedule", "")
+	viper.SetDefault("ldap.disabledfilter", "")
+	viper.SetDefault("ldap.admingroup", "")
+	viper.SetDefault("ldap.adminfilter", "")
 	viper.SetDefault("jellyfin.enabled", false)
 	viper.SetDefault("jellyfin.servername", "")
 	viper.SetDefault("jellyfin.autodiscovery", false)

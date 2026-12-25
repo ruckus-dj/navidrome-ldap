@@ -31,6 +31,7 @@ var sensitiveFieldsFullMask = []string{
 	"DevAutoCreateAdminPassword",
 	"PasswordEncryptionKey",
 	"Prometheus.Password",
+	"LDAP.BindPassword",
 }
 
 type configResponse struct {

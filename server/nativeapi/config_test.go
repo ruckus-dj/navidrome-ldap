@@ -84,6 +84,7 @@ var _ = Describe("Config API", func() {
 					c.PasswordEncryptionKey = "encryptionkey789"
 					c.DevAutoCreateAdminPassword = "adminpassword123"
 					c.Prometheus.Password = "prometheuspass"
+					c.LDAP.BindPassword = "service-secret"
 				})
 
 				req := createAuthenticatedConfigRequest(adminToken)
@@ -110,6 +111,7 @@ var _ = Describe("Config API", func() {
 				prometheus, ok := resp.Config["Prometheus"].(map[string]any)
 				Expect(ok).To(BeTrue())
 				Expect(prometheus["Password"]).To(Equal("****"))
+				Expect(resp.Config["LDAP"]).To(HaveKeyWithValue("BindPassword", "****"))
 			})
 
 			It("handles empty sensitive values", func() {

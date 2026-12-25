@@ -157,13 +157,7 @@ func authenticate(ds model.DataStore) func(next http.Handler) http.Handler {
 					return
 				}
 
-				usr, err = ds.User().FindByUsernameWithPassword(ctx, username)
-				if err == nil {
-					err = validateCredentials(usr, pass, token, salt, jwt)
-					if errors.Is(err, model.ErrInvalidAuth) && pass != "" && jwt == "" {
-						keyPlayer, err = playerFromPasswordKey(ctx, ds, usr, pass)
-					}
-				}
+				usr, keyPlayer, err = authenticateCredentials(ctx, ds, username, pass, token, salt, jwt)
 				invalidLogin := errors.Is(err, model.ErrNotFound) || errors.Is(err, model.ErrInvalidAuth)
 				slot.release(authOutcomeOf(err))
 				switch {
@@ -193,6 +187,45 @@ func authenticate(ds model.DataStore) func(next http.Handler) http.Handler {
 
 var apiKeyConflicts = []string{"u", "p", "t", "s", "jwt"}
 
+func authenticateCredentials(ctx context.Context, ds model.DataStore, username, pass, token, salt, jwt string) (*model.User, *model.Player, error) {
+	password := decodePassword(pass)
+	if jwt == "" && password != "" && conf.Server().LDAP.Host != "" {
+		// Never send a player's key to the directory, even with another username.
+		if strings.HasPrefix(password, consts.APIKeyPrefix) {
+			player, err := ds.Player().FindByAPIKey(ctx, password)
+			if err == nil {
+				user, err := ds.User().FindByUsername(ctx, username)
+				if err != nil {
+					return nil, nil, err
+				}
+				if user.IsLDAP() || player.UserId != user.ID {
+					return nil, nil, model.ErrInvalidAuth
+				}
+				return user, player, nil
+			}
+			if !errors.Is(err, model.ErrNotFound) {
+				return nil, nil, err
+			}
+		}
+		user, err := server.ValidateLogin(ctx, ds.User(), username, password)
+		if user == nil && err == nil {
+			err = model.ErrInvalidAuth
+		}
+		return user, nil, err
+	}
+
+	user, err := ds.User().FindByUsernameWithPassword(ctx, username)
+	if err != nil {
+		return nil, nil, err
+	}
+	err = validateCredentials(user, pass, token, salt, jwt)
+	if errors.Is(err, model.ErrInvalidAuth) && !user.IsLDAP() && pass != "" && jwt == "" {
+		player, err := playerFromPasswordKey(ctx, ds, user, pass)
+		return user, player, err
+	}
+	return user, nil, err
+}
+
 func authenticateAPIKey(ctx context.Context, ds model.DataStore, limiter *authLimiter, r *http.Request, key string) (*model.User, *model.Player, error) {
 	query := r.URL.Query()
 	for _, param := range apiKeyConflicts {
@@ -216,6 +249,9 @@ func authenticateAPIKey(ctx context.Context, ds model.DataStore, limiter *authLi
 	var usr *model.User
 	if err == nil {
 		usr, err = ds.User().Get(ctx, player.UserId)
+		if err == nil && usr.IsLDAP() {
+			err = model.ErrNotFound
+		}
 	}
 	slot.release(authOutcomeOf(err))
 	switch {
@@ -280,6 +316,8 @@ func validateCredentials(user *model.User, pass, token, salt, jwt string) error 
 		valid = err == nil &&
 			claims.Subject == user.UserName &&
 			auth.CheckClaims(claims, *user, auth.AudienceSubsonic) == nil
+	case user.IsLDAP() || user.Password == "":
+		return model.ErrInvalidAuth
 	case pass != "":
 		valid = decodePassword(pass) == user.Password
 	case token != "":
